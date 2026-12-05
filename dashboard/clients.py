@@ -17,6 +17,7 @@ from .errors import StaffError
 from finance import penalties
 from finance.models import METHOD_CHOICES, CashOperation, Penalty
 from feedback.models import VisitReview
+from imports.models import SalonClient
 from notifications.models import AppointmentTelegram
 from portfolio.models import WorkPhoto
 from retention.models import RhythmMessage
@@ -72,6 +73,37 @@ def client_rows(company, master=None, **filters):
     )
 
 
+def imported_data(client):
+    if client is None:
+        return None
+    return {'visits': client.visits, 'spent': money(client.spent),
+            'first_visit': client.first_visit.isoformat() if client.first_visit else None,
+            'last_visit': client.last_visit.isoformat() if client.last_visit else None,
+            'birthday': client.birthday.isoformat() if client.birthday else None, 'email': client.email}
+
+
+def merge_imported(data, client):
+    """Визиты, сумма и даты из старой программы (Altegio, Excel) — вместе с визитами у нас."""
+    if client is None:
+        return data
+    data['visits'] += client.visits
+    data['paid'] = money(Decimal(data['paid']) + client.spent)
+    dates = [d for d in (data['last_visit'], client.last_visit and client.last_visit.isoformat()) if d]
+    data['last_visit'] = max(dates) if dates else None
+    firsts = [d for d in (data['first_date'], client.first_visit and client.first_visit.isoformat()) if d]
+    data['first_date'] = min(firsts) if firsts else None
+    if not data['name']:
+        data['name'] = client.name
+    data['imported'] = imported_data(client)
+    return data
+
+
+def imported_only_row(client):
+    return {'client_phone': client.phone, 'name': client.name, 'total': 0, 'visits': 0, 'no_shows': 0,
+            'cancelled': 0, 'paid_sum': None, 'paid_count': 0, 'first_date': None, 'last_date': None,
+            'last_visit': None, 'next_visit': None}
+
+
 def row_data(row):
     paid_count = row['paid_count']
     return {
@@ -119,12 +151,15 @@ class ClientListView(APIView):
         if request.query_params.get('blacklist') == '1':
             rows = rows.filter(client_phone__in=Penalty.objects.filter(
                 company=company, status__in=penalties.ACTIVE).values('phone'))
-        rows = rows.order_by(*SORTS.get(request.query_params.get('sort'), SORTS['last']))
         try:
             page = max(1, int(request.query_params.get('page') or 1))
         except ValueError:
             page = 1
         start = (page - 1) * PAGE_SIZE
+        sort = request.query_params.get('sort')
+        if request.staff.is_manager and SalonClient.objects.filter(company=company).exists():
+            return self.with_imported(request, company, rows, query, sort, start)
+        rows = rows.order_by(*SORTS.get(sort, SORTS['last']))
         page_rows = list(rows[start:start + PAGE_SIZE])
         black = penalties.blacklist(company, [row['client_phone'] for row in page_rows])
         return Response({
@@ -132,6 +167,43 @@ class ClientListView(APIView):
             'page_size': PAGE_SIZE,
             'results': [{**row_data(row), 'blacklist': penalties.blacklist_data(black.get(row['client_phone']))}
                         for row in page_rows],
+        })
+
+    def with_imported(self, request, company, rows, query, sort, start):
+        """Салон перенёс базу: клиенты из записей + перенесённые без записей, статистика сложена."""
+        imported = SalonClient.objects.filter(company=company)
+        if query:
+            digits = re.sub(r'\D', '', query).lstrip('0')
+            match = Q(name__icontains=query)
+            if len(digits) >= 3:
+                match |= Q(phone__contains=digits)
+            imported = imported.filter(match)
+        if request.query_params.get('blacklist') == '1':
+            imported = imported.filter(phone__in=Penalty.objects.filter(
+                company=company, status__in=penalties.ACTIVE).values('phone'))
+        everyone = {c.phone: c for c in SalonClient.objects.filter(company=company)}
+        items = [merge_imported(row_data(row), everyone.get(row['client_phone'])) for row in rows]
+        known = {item['phone'] for item in items}
+        # Перенесённые клиенты без записей у нас (с учётом поиска и фильтра)
+        items += [merge_imported(row_data(imported_only_row(c)), c) for c in imported if c.phone not in known]
+        key = {
+            'visits': lambda i: (-i['visits'], i['phone']),
+            'paid': lambda i: (-Decimal(i['paid']), i['phone']),
+            'name': lambda i: ((i['name'] or '').lower(), i['phone']),
+        }.get(sort)
+        if key:
+            items.sort(key=key)
+        else:
+            # Последние визиты сверху, без даты — в конце
+            items.sort(key=lambda i: (max(i['next_visit'] or '', i['last_visit'] or '', i['first_date'] or ''),
+                                      i['phone']), reverse=True)
+        page_items = items[start:start + PAGE_SIZE]
+        black = penalties.blacklist(company, [item['phone'] for item in page_items])
+        return Response({
+            'count': len(items),
+            'page_size': PAGE_SIZE,
+            'results': [{**item, 'blacklist': penalties.blacklist_data(black.get(item['phone']))}
+                        for item in page_items],
         })
 
 
@@ -151,15 +223,16 @@ class ClientCardView(APIView):
         visible = scope(request)
         phone = phone_param(request.query_params.get('phone'))
         rows = list(client_rows(company, visible.get('master'), client_phone=phone))
-        if not rows:
+        imported = SalonClient.objects.filter(company=company, phone=phone).first() if request.staff.is_manager else None
+        if not rows and imported is None:
             raise StaffError(NOT_FOUND_MESSAGE, status.HTTP_404_NOT_FOUND)
-        row = rows[0]
+        row = rows[0] if rows else imported_only_row(imported)
         appointments = Appointment.objects.filter(**visible, client_phone=phone)
         history = (appointments.select_related('service', 'master', 'payment')
                    .order_by('-date', '-start_time', '-id')[:MAX_HISTORY])
         note = ClientNote.objects.filter(company=company, phone=phone).first()
         return Response({
-            **row_data(row),
+            **merge_imported(row_data(row), imported),
             'top_master': most_frequent(appointments, 'master'),
             'top_service': most_frequent(appointments, 'service'),
             'note': note.text if note else '',
@@ -263,9 +336,11 @@ class ClientForgetView(APIView):
         company = request.staff.company
         phone = phone_param(request.data.get('phone'))
         appointments = Appointment.objects.filter(company=company, client_phone=phone)
-        if not appointments.exists():
+        imported = SalonClient.objects.filter(company=company, phone=phone)
+        if not appointments.exists() and not imported.exists():
             raise StaffError(NOT_FOUND_MESSAGE, status.HTTP_404_NOT_FOUND)
         with transaction.atomic():
+            imported.delete()
             ids = list(appointments.values_list('id', flat=True))
             AppointmentTelegram.objects.filter(appointment_id__in=ids).delete()
             # Приходы за штрафы остаются в кассе, но без имени клиента в комментарии
