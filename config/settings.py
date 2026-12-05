@@ -69,6 +69,7 @@ INSTALLED_APPS = [
     'feedback',
     'portfolio',
     'promo',
+    'imports',
 ]
 
 MIDDLEWARE = [

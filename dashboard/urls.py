@@ -47,4 +47,5 @@ urlpatterns = [
     path('reviews/', include('feedback.urls')),
     path('works/', include('portfolio.urls')),
     path('promo/', include('promo.urls')),
+    path('import/', include('imports.urls')),
 ] + router.urls
